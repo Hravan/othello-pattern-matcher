@@ -12,8 +12,17 @@ Available similarity strategies (all purely sequence-based, no board state):
     - POSITIONAL: fraction of moves matching at the same ply
     - WEIGHTED  : positional overlap weighted toward recent moves
 
+The corpus can be a single PGN file **or** a folder containing one or more
+*.pgn files.  All files in the folder are loaded and merged into a single
+corpus automatically.
+
 Usage:
+    # single file (original behaviour)
     matcher = OthelloPatternMatcher("liveothello2010.pgn", strategy="LCS")
+
+    # folder of PGN files
+    matcher = OthelloPatternMatcher("pgn_games/", strategy="LCS")
+
     move = matcher.best_move(["d3", "c5", "f6"])
     dist = matcher.move_distribution(["d3", "c5", "f6"])
 """
@@ -67,6 +76,49 @@ def parse_pgn(path: str | Path) -> list[list[str]]:
     if current:
         games.append(current)
     return games
+
+
+def parse_pgn_folder(folder: str | Path) -> list[list[str]]:
+    """Load and merge every *.pgn file found directly inside *folder*.
+
+    Files are processed in sorted order so results are deterministic.
+    Raises ``FileNotFoundError`` if the folder does not exist, and
+    ``ValueError`` if it contains no *.pgn files.
+    """
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Not a directory: {folder}")
+    pgn_files = sorted(folder.glob("*.pgn"))
+    if not pgn_files:
+        raise ValueError(f"No *.pgn files found in {folder}")
+    games: list[list[str]] = []
+    for pgn_file in pgn_files:
+        games.extend(parse_pgn(pgn_file))
+    return games
+
+
+def load_corpus(path: str | Path) -> tuple[list[list[str]], str]:
+    """Return ``(games, description)`` from either a PGN file or a folder.
+
+    When *path* is a directory every ``*.pgn`` file inside it is loaded.
+    When *path* is a file it is loaded directly.
+    The returned description is a human-readable summary used in ``__repr__``.
+    """
+    path = Path(path)
+    if path.is_dir():
+        pgn_files = sorted(path.glob("*.pgn"))
+        if not pgn_files:
+            raise ValueError(f"No *.pgn files found in {path}")
+        games: list[list[str]] = []
+        for pgn_file in pgn_files:
+            games.extend(parse_pgn(pgn_file))
+        description = f"{path} ({len(pgn_files)} file{'s' if len(pgn_files) != 1 else ''})"
+    elif path.is_file():
+        games = parse_pgn(path)
+        description = str(path)
+    else:
+        raise FileNotFoundError(f"Path not found: {path}")
+    return games, description
 
 
 # ---------------------------------------------------------------------------
@@ -190,21 +242,23 @@ class OthelloPatternMatcher:
 
     Parameters
     ----------
-    pgn_path   : path to the PGN corpus
-    strategy   : similarity strategy for unseen positions
-                 one of "LCS", "EDIT", "POSITIONAL", "WEIGHTED"
-    top_k      : number of most-similar games to aggregate over in fallback
+    corpus_path : path to a single PGN file **or** a folder containing
+                  one or more *.pgn files.  All files in a folder are
+                  merged into a single corpus automatically.
+    strategy    : similarity strategy for unseen positions
+                  one of "LCS", "EDIT", "POSITIONAL", "WEIGHTED"
+    top_k       : number of most-similar games to aggregate over in fallback
     """
 
     def __init__(
         self,
-        pgn_path: str | Path,
+        corpus_path: str | Path,
         strategy: str = "LCS",
         top_k: int = 10,
     ):
         if strategy not in STRATEGIES:
             raise ValueError(f"Unknown strategy '{strategy}'. Choose from: {list(STRATEGIES)}")
-        self.games = parse_pgn(pgn_path)
+        self.games, self._corpus_description = load_corpus(corpus_path)
         self.strategy = STRATEGIES[strategy]
         self.top_k = top_k
         self._trie: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -303,6 +357,7 @@ class OthelloPatternMatcher:
     def __repr__(self) -> str:
         return (
             f"OthelloPatternMatcher("
+            f"corpus={self._corpus_description}, "
             f"{len(self.games)} games, "
             f"{len(self._trie)} unique prefixes, "
             f"strategy={self.strategy.name}, "
@@ -317,11 +372,12 @@ class OthelloPatternMatcher:
 if __name__ == "__main__":
     import sys
 
-    pgn_file = sys.argv[1] if len(sys.argv) > 1 else "liveothello2010.pgn"
+    # Accept a file *or* a folder as the first argument.
+    corpus_path = sys.argv[1] if len(sys.argv) > 1 else "liveothello2010.pgn"
     strategy = sys.argv[2] if len(sys.argv) > 2 else "LCS"
 
-    print(f"Loading {pgn_file} with strategy={strategy} ...")
-    matcher = OthelloPatternMatcher(pgn_file, strategy=strategy)
+    print(f"Loading corpus from '{corpus_path}' with strategy={strategy} ...")
+    matcher = OthelloPatternMatcher(corpus_path, strategy=strategy)
     print(matcher)
     print()
 
@@ -344,5 +400,5 @@ if __name__ == "__main__":
     # --- Compare all strategies on the unseen position ---
     print("Strategy comparison on unseen position:")
     for name in STRATEGIES:
-        m = OthelloPatternMatcher(pgn_file, strategy=name)
+        m = OthelloPatternMatcher(corpus_path, strategy=name)
         print(f"  {name:12s}: {m.best_move(unseen)}")
