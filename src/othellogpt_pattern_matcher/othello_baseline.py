@@ -272,7 +272,7 @@ class SuffixMatcher:
     - No fuzzy matching of any kind.
     """
 
-    def __init__(self, games: list[list[str]], n: int = 5):
+    def __init__(self, games: list[list[str]], n: int = 10):
         import random as _random
         self.n = n
         self._rng = _random.Random(42)
@@ -450,6 +450,92 @@ class OthelloPatternMatcher:
         )
 
 
+
+# ---------------------------------------------------------------------------
+# Othello board — used for legality checking
+# ---------------------------------------------------------------------------
+
+class OthelloBoard:
+    """
+    Minimal Othello board for legality checking.
+
+    Squares are referenced by algebraic notation: a1–h8.
+    Columns a–h map to x=0–7, rows 1–8 map to y=0–7.
+
+    Black moves first.  When one side has no legal moves, that side passes
+    automatically — the other side keeps playing until both pass or the board
+    is full.
+    """
+
+    BLACK =  1
+    WHITE = -1
+    EMPTY =  0
+
+    DIRS = [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)]
+
+    @staticmethod
+    def _parse(move: str) -> tuple[int, int]:
+        col = ord(move[0].lower()) - ord("a")
+        row = int(move[1]) - 1
+        return col, row
+
+    @staticmethod
+    def _unparse(col: int, row: int) -> str:
+        return f"{chr(ord('a') + col)}{row + 1}"
+
+    def __init__(self) -> None:
+        self.board = [[self.EMPTY] * 8 for _ in range(8)]
+        # Standard opening position
+        self.board[3][3] = self.WHITE
+        self.board[4][4] = self.WHITE
+        self.board[3][4] = self.BLACK
+        self.board[4][3] = self.BLACK
+        self.turn = self.BLACK  # Black moves first
+
+    def _flips(self, col: int, row: int, color: int) -> list[tuple[int,int]]:
+        """Return all squares that would be flipped by playing color at (col, row)."""
+        opp = -color
+        flipped = []
+        for dc, dr in self.DIRS:
+            c, r = col + dc, row + dr
+            line = []
+            while 0 <= c < 8 and 0 <= r < 8 and self.board[c][r] == opp:
+                line.append((c, r))
+                c += dc
+                r += dr
+            if line and 0 <= c < 8 and 0 <= r < 8 and self.board[c][r] == color:
+                flipped.extend(line)
+        return flipped
+
+    def legal_moves(self) -> list[str]:
+        """Return all legal moves for the current player as algebraic strings."""
+        moves = []
+        for col in range(8):
+            for row in range(8):
+                if self.board[col][row] == self.EMPTY:
+                    if self._flips(col, row, self.turn):
+                        moves.append(self._unparse(col, row))
+        return moves
+
+    def apply_move(self, move: str) -> None:
+        """
+        Apply a move for the current player.  Advances turn automatically,
+        skipping a player who has no legal moves.
+        Raises ValueError if the move is illegal.
+        """
+        col, row = self._parse(move)
+        flips = self._flips(col, row, self.turn)
+        if not flips:
+            raise ValueError(f"Illegal move {move!r} for {'BLACK' if self.turn == self.BLACK else 'WHITE'}")
+        self.board[col][row] = self.turn
+        for c, r in flips:
+            self.board[c][r] = self.turn
+        # Advance turn, passing if necessary
+        self.turn = -self.turn
+        if not self.legal_moves():
+            self.turn = -self.turn  # opponent also has no moves — game over or pass back
+
+
 # ---------------------------------------------------------------------------
 # Demo
 # ---------------------------------------------------------------------------
@@ -459,7 +545,7 @@ if __name__ == "__main__":
 
     # Accept a file *or* a folder as the first argument.
     corpus_path = sys.argv[1] if len(sys.argv) > 1 else "liveothello2010.pgn"
-    strategy    = sys.argv[2] if len(sys.argv) > 2 else "LCS"
+    strategy    = sys.argv[2] if len(sys.argv) > 2 else "SUFFIX"
 
     # --- Load, split, build matcher on train only -----------------------
     print(f"Loading corpus from '{corpus_path}' ...")
@@ -482,17 +568,22 @@ if __name__ == "__main__":
     # --- Evaluate on the test set ---------------------------------------
     # For each test game, present the first N moves and ask for the next one.
     correct = 0
+    legal   = 0
     total   = 0
     exact_correct = 0
     exact_total   = 0
 
-    test_games = test_games[:1]
     for game in tqdm(test_games, desc='Iterating over games'):
-        for ply in tqdm(range(len(game) - 1), desc='Iterating over sequences in one game'):
+        board = OthelloBoard()
+        for ply in range(len(game) - 1):
             prefix    = game[:ply]
             true_move = game[ply]
             predicted = matcher.best_move(prefix)
-            is_exact = matcher.is_exact_match(prefix)
+            is_exact  = matcher.is_exact_match(prefix)
+            legal_now = board.legal_moves()
+
+            if predicted.lower() in legal_now:
+                legal += 1
             if predicted == true_move:
                 correct += 1
                 if is_exact:
@@ -501,8 +592,15 @@ if __name__ == "__main__":
             if is_exact:
                 exact_total += 1
 
-    overall_acc = correct / total if total else 0.0
-    exact_acc   = exact_correct / exact_total if exact_total else 0.0
+            # Advance board with the ground-truth move
+            try:
+                board.apply_move(true_move.lower())
+            except ValueError:
+                break  # malformed game — stop here
+
+    overall_acc  = correct / total if total else 0.0
+    legality_acc = legal   / total if total else 0.0
+    exact_acc    = exact_correct / exact_total if exact_total else 0.0
     fallback_total   = total - exact_total
     fallback_correct = correct - exact_correct
     fallback_acc     = fallback_correct / fallback_total if fallback_total else 0.0
@@ -510,6 +608,7 @@ if __name__ == "__main__":
     print("Test-set evaluation:")
     print(f"  Positions evaluated : {total}")
     print(f"  Overall accuracy    : {overall_acc:.3f}  ({correct}/{total})")
+    print(f"  Legality accuracy   : {legality_acc:.3f}  ({legal}/{total})")
     print(f"  Exact-match acc     : {exact_acc:.3f}  ({exact_correct}/{exact_total})")
     print(f"  Fallback acc        : {fallback_acc:.3f}  ({fallback_correct}/{fallback_total})")
     print()
