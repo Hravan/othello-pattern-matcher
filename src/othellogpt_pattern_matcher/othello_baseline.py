@@ -12,16 +12,12 @@ Available similarity strategies (all purely sequence-based, no board state):
     - POSITIONAL: fraction of moves matching at the same ply
     - WEIGHTED  : positional overlap weighted toward recent moves
 
-The corpus can be a single PGN file **or** a folder containing one or more
-*.pgn files.  All files in the folder are loaded and merged into a single
-corpus automatically.
+Corpus loading and train/test splitting are done outside the matcher so
+that the same split can be reused across experiments:
 
-Usage:
-    # single file (original behaviour)
-    matcher = OthelloPatternMatcher("liveothello2010.pgn", strategy="LCS")
-
-    # folder of PGN files
-    matcher = OthelloPatternMatcher("pgn_games/", strategy="LCS")
+    games = load_corpus("pgn_games/")          # file or folder
+    train, test = split_games(games, test_fraction=0.1)
+    matcher = OthelloPatternMatcher(train, strategy="LCS")
 
     move = matcher.best_move(["d3", "c5", "f6"])
     dist = matcher.move_distribution(["d3", "c5", "f6"])
@@ -34,6 +30,8 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
+
+from tqdm import tqdm
 
 
 # ---------------------------------------------------------------------------
@@ -97,12 +95,12 @@ def parse_pgn_folder(folder: str | Path) -> list[list[str]]:
     return games
 
 
-def load_corpus(path: str | Path) -> tuple[list[list[str]], str]:
-    """Return ``(games, description)`` from either a PGN file or a folder.
+def load_corpus(path: str | Path) -> list[list[str]]:
+    """Return all games from either a PGN file or a folder of PGN files.
 
-    When *path* is a directory every ``*.pgn`` file inside it is loaded.
-    When *path* is a file it is loaded directly.
-    The returned description is a human-readable summary used in ``__repr__``.
+    When *path* is a directory every ``*.pgn`` file inside it is loaded and
+    merged (sorted order for determinism).  When *path* is a file it is
+    loaded directly.
     """
     path = Path(path)
     if path.is_dir():
@@ -112,13 +110,38 @@ def load_corpus(path: str | Path) -> tuple[list[list[str]], str]:
         games: list[list[str]] = []
         for pgn_file in pgn_files:
             games.extend(parse_pgn(pgn_file))
-        description = f"{path} ({len(pgn_files)} file{'s' if len(pgn_files) != 1 else ''})"
+        return games
     elif path.is_file():
-        games = parse_pgn(path)
-        description = str(path)
+        return parse_pgn(path)
     else:
         raise FileNotFoundError(f"Path not found: {path}")
-    return games, description
+
+
+def split_games(
+    games: list[list[str]],
+    test_fraction: float = 0.1,
+    seed: int = 42,
+) -> tuple[list[list[str]], list[list[str]]]:
+    """Randomly split *games* into ``(train, test)`` lists.
+
+    Parameters
+    ----------
+    games         : full list of game move sequences
+    test_fraction : fraction of games to hold out for testing (default 0.1)
+    seed          : random seed for reproducibility
+
+    Returns
+    -------
+    train, test   : two disjoint lists of games
+    """
+    import random
+    if not 0.0 < test_fraction < 1.0:
+        raise ValueError(f"test_fraction must be in (0, 1), got {test_fraction}")
+    rng = random.Random(seed)
+    shuffled = games[:]
+    rng.shuffle(shuffled)
+    split = max(1, int(len(shuffled) * test_fraction))
+    return shuffled[split:], shuffled[:split]
 
 
 # ---------------------------------------------------------------------------
@@ -242,23 +265,23 @@ class OthelloPatternMatcher:
 
     Parameters
     ----------
-    corpus_path : path to a single PGN file **or** a folder containing
-                  one or more *.pgn files.  All files in a folder are
-                  merged into a single corpus automatically.
-    strategy    : similarity strategy for unseen positions
-                  one of "LCS", "EDIT", "POSITIONAL", "WEIGHTED"
-    top_k       : number of most-similar games to aggregate over in fallback
+    games    : pre-loaded list of game move sequences (e.g. the training split
+               returned by ``split_games``).  Corpus loading and splitting are
+               intentionally kept outside this class.
+    strategy : similarity strategy for unseen positions
+               one of "LCS", "EDIT", "POSITIONAL", "WEIGHTED"
+    top_k    : number of most-similar games to aggregate over in fallback
     """
 
     def __init__(
         self,
-        corpus_path: str | Path,
+        games: list[list[str]],
         strategy: str = "LCS",
         top_k: int = 10,
     ):
         if strategy not in STRATEGIES:
             raise ValueError(f"Unknown strategy '{strategy}'. Choose from: {list(STRATEGIES)}")
-        self.games, self._corpus_description = load_corpus(corpus_path)
+        self.games = games
         self.strategy = STRATEGIES[strategy]
         self.top_k = top_k
         self._trie: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -357,8 +380,7 @@ class OthelloPatternMatcher:
     def __repr__(self) -> str:
         return (
             f"OthelloPatternMatcher("
-            f"corpus={self._corpus_description}, "
-            f"{len(self.games)} games, "
+            f"{len(self.games)} train games, "
             f"{len(self._trie)} unique prefixes, "
             f"strategy={self.strategy.name}, "
             f"top_k={self.top_k})"
@@ -374,31 +396,59 @@ if __name__ == "__main__":
 
     # Accept a file *or* a folder as the first argument.
     corpus_path = sys.argv[1] if len(sys.argv) > 1 else "liveothello2010.pgn"
-    strategy = sys.argv[2] if len(sys.argv) > 2 else "LCS"
+    strategy    = sys.argv[2] if len(sys.argv) > 2 else "LCS"
 
-    print(f"Loading corpus from '{corpus_path}' with strategy={strategy} ...")
-    matcher = OthelloPatternMatcher(corpus_path, strategy=strategy)
+    # --- Load, split, build matcher on train only -----------------------
+    print(f"Loading corpus from '{corpus_path}' ...")
+    all_games = load_corpus(corpus_path)
+    train_games, test_games = split_games(all_games, test_fraction=0.1)
+    print(f"  Total: {len(all_games)} games  |  Train: {len(train_games)}  |  Test: {len(test_games)}")
+    print()
+
+    matcher = OthelloPatternMatcher(train_games, strategy=strategy)
     print(matcher)
     print()
 
-    # --- Seen position ---
+    # --- Quick sanity check on a known position from train --------------
     seen = ["d3", "c5"]
-    print(f"Seen position {seen}  (exact={matcher.is_exact_match(seen)}):")
+    print(f"Train position {seen}  (exact={matcher.is_exact_match(seen)}):")
     print(f"  best move    : {matcher.best_move(seen)}")
     print(f"  distribution : {matcher.move_distribution(seen)}")
     print()
 
-    # --- Simulate an unseen position ---
-    unseen = ["d3", "c5", "b6", "a7", "h1", "h8"]
-    print(f"Unseen position {unseen}  (exact={matcher.is_exact_match(unseen)}):")
-    print(f"  best move    : {matcher.best_move(unseen)}")
-    dist = matcher.move_distribution(unseen)
-    top5 = dict(list(sorted(dist.items(), key=lambda x: -x[1]))[:5])
-    print(f"  distribution (top 5): {top5}")
-    print()
+    # --- Evaluate on the test set ---------------------------------------
+    # For each test game, present the first N moves and ask for the next one.
+    correct = 0
+    total   = 0
+    exact_correct = 0
+    exact_total   = 0
 
-    # --- Compare all strategies on the unseen position ---
-    print("Strategy comparison on unseen position:")
-    for name in STRATEGIES:
-        m = OthelloPatternMatcher(corpus_path, strategy=name)
-        print(f"  {name:12s}: {m.best_move(unseen)}")
+    test_games = test_games[:1]
+    for game in tqdm(test_games, desc='Iterating over games'):
+        for ply in tqdm(range(len(game) - 1), desc='Iterating over sequences in one game'):
+            prefix    = game[:ply]
+            true_move = game[ply]
+            predicted = matcher.best_move(prefix)
+            if predicted is None:
+                continue
+            is_exact = matcher.is_exact_match(prefix)
+            if predicted == true_move:
+                correct += 1
+                if is_exact:
+                    exact_correct += 1
+            total += 1
+            if is_exact:
+                exact_total += 1
+
+    overall_acc = correct / total if total else 0.0
+    exact_acc   = exact_correct / exact_total if exact_total else 0.0
+    fallback_total   = total - exact_total
+    fallback_correct = correct - exact_correct
+    fallback_acc     = fallback_correct / fallback_total if fallback_total else 0.0
+
+    print("Test-set evaluation:")
+    print(f"  Positions evaluated : {total}")
+    print(f"  Overall accuracy    : {overall_acc:.3f}  ({correct}/{total})")
+    print(f"  Exact-match acc     : {exact_acc:.3f}  ({exact_correct}/{exact_total})")
+    print(f"  Fallback acc        : {fallback_acc:.3f}  ({fallback_correct}/{fallback_total})")
+    print()
