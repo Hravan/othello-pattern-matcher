@@ -253,6 +253,56 @@ STRATEGIES: dict[str, SimilarityStrategy] = {
     ]
 }
 
+ALL_SQUARES: list[str] = [
+    f"{col}{row}" for col in "abcdefgh" for row in "12345678"
+]
+
+
+# ---------------------------------------------------------------------------
+# Suffix matcher
+# ---------------------------------------------------------------------------
+
+class SuffixMatcher:
+    """
+    Exact match on the last n moves only.
+
+    - When fewer than n moves have been played, falls back to exact full-prefix
+      match (same as OthelloPatternMatcher's primary lookup).
+    - When nothing matches at all, returns a random square.
+    - No fuzzy matching of any kind.
+    """
+
+    def __init__(self, games: list[list[str]], n: int = 5):
+        import random as _random
+        self.n = n
+        self._rng = _random.Random(42)
+        self._suffix_trie: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self._prefix_trie: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self._build(games)
+
+    def _build(self, games: list[list[str]]) -> None:
+        for game in games:
+            for i in range(len(game) - 1):
+                next_move = game[i]
+                if i < self.n:
+                    self._prefix_trie[tuple(game[:i])][next_move] += 1
+                else:
+                    self._suffix_trie[tuple(game[i - self.n:i])][next_move] += 1
+
+    def best_move(self, moves_so_far: list[str]) -> str:
+        dist = self.move_distribution(moves_so_far)
+        if not dist:
+            return self._rng.choice(ALL_SQUARES)
+        return max(dist, key=dist.get)
+
+    def move_distribution(self, moves_so_far: list[str]) -> dict[str, int]:
+        if len(moves_so_far) >= self.n:
+            suffix = tuple(moves_so_far[-self.n:])
+            return dict(self._suffix_trie.get(suffix, {}))
+        else:
+            key = tuple(moves_so_far)
+            return dict(self._prefix_trie.get(key, {}))
+
 
 # ---------------------------------------------------------------------------
 # Pattern matcher
@@ -278,13 +328,23 @@ class OthelloPatternMatcher:
         games: list[list[str]],
         strategy: str = "LCS",
         top_k: int = 10,
+        suffix_n: int = 5,
     ):
-        if strategy not in STRATEGIES:
-            raise ValueError(f"Unknown strategy '{strategy}'. Choose from: {list(STRATEGIES)}")
+        import random as _random
+        all_strategies = list(STRATEGIES) + ["SUFFIX"]
+        if strategy not in all_strategies:
+            raise ValueError(f"Unknown strategy '{strategy}'. Choose from: {all_strategies}")
         self.games = games
-        self.strategy = STRATEGIES[strategy]
+        self.strategy_name = strategy
         self.top_k = top_k
         self._trie: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self._rng = _random.Random(42)
+        if strategy == "SUFFIX":
+            self._suffix_matcher = SuffixMatcher(games, n=suffix_n)
+            self.strategy = None
+        else:
+            self._suffix_matcher = None
+            self.strategy = STRATEGIES[strategy]
         self._build()
 
     def _build(self) -> None:
@@ -298,25 +358,28 @@ class OthelloPatternMatcher:
     # Public API
     # ------------------------------------------------------------------
 
-    def best_move(self, moves_so_far: list[str]) -> Optional[str]:
-        """Most likely next move. Uses exact match, falls back to similarity."""
+    def best_move(self, moves_so_far: list[str]) -> str:
+        """Most likely next move. Exact match → fallback → random."""
         dist = self.move_distribution(moves_so_far)
         if not dist:
-            return None
+            return self._rng.choice(ALL_SQUARES)
         return max(dist, key=dist.get)
 
     def move_distribution(self, moves_so_far: list[str]) -> dict[str, float]:
         """
         Frequency table of next moves.
 
-        Exact match: raw counts from the trie.
-        Fallback: similarity-weighted vote over the top-k most similar games.
-        Returns empty dict only if the corpus is empty.
+        1. Exact prefix match (always tried first).
+        2. Fallback: suffix match (SUFFIX strategy) or similarity search.
+        Returns empty dict only if the fallback also finds nothing.
         """
         key = tuple(moves_so_far)
 
         if key in self._trie:
             return dict(self._trie[key])
+
+        if self._suffix_matcher is not None:
+            return self._suffix_matcher.move_distribution(moves_so_far)
 
         return self._similarity_distribution(moves_so_far)
 
@@ -382,7 +445,7 @@ class OthelloPatternMatcher:
             f"OthelloPatternMatcher("
             f"{len(self.games)} train games, "
             f"{len(self._trie)} unique prefixes, "
-            f"strategy={self.strategy.name}, "
+            f"strategy={self.strategy_name}, "
             f"top_k={self.top_k})"
         )
 
@@ -429,8 +492,6 @@ if __name__ == "__main__":
             prefix    = game[:ply]
             true_move = game[ply]
             predicted = matcher.best_move(prefix)
-            if predicted is None:
-                continue
             is_exact = matcher.is_exact_match(prefix)
             if predicted == true_move:
                 correct += 1
