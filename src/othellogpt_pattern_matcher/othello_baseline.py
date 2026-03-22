@@ -264,19 +264,28 @@ ALL_SQUARES: list[str] = [
 
 class SuffixMatcher:
     """
-    Exact match on the last n moves only.
+    Exact match on the last n moves.
 
     - When fewer than n moves have been played, falls back to exact full-prefix
       match (same as OthelloPatternMatcher's primary lookup).
     - When nothing matches at all, returns a random square.
     - No fuzzy matching of any kind.
+
+    Parameters
+    ----------
+    n     : maximum suffix window size
+    chain : if True, fall back to n-1, n-2, ... 1 before giving up
     """
 
-    def __init__(self, games: list[list[str]], n: int = 10):
+    def __init__(self, games: list[list[str]], n: int = 5, chain: bool = False):
         import random as _random
         self.n = n
+        self.chain = chain
         self._rng = _random.Random(42)
-        self._suffix_trie: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        # one trie per window size 1..n, plus the prefix trie for early plies
+        self._suffix_tries: dict[int, dict[tuple, dict[str, int]]] = {
+            w: defaultdict(lambda: defaultdict(int)) for w in range(1, n + 1)
+        }
         self._prefix_trie: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         self._build(games)
 
@@ -286,8 +295,9 @@ class SuffixMatcher:
                 next_move = game[i]
                 if i < self.n:
                     self._prefix_trie[tuple(game[:i])][next_move] += 1
-                else:
-                    self._suffix_trie[tuple(game[i - self.n:i])][next_move] += 1
+                for w in range(1, min(self.n, i) + 1):
+                    suffix = tuple(game[i - w:i])
+                    self._suffix_tries[w][suffix][next_move] += 1
 
     def best_move(self, moves_so_far: list[str]) -> str:
         dist = self.move_distribution(moves_so_far)
@@ -296,12 +306,18 @@ class SuffixMatcher:
         return max(dist, key=dist.get)
 
     def move_distribution(self, moves_so_far: list[str]) -> dict[str, int]:
-        if len(moves_so_far) >= self.n:
-            suffix = tuple(moves_so_far[-self.n:])
-            return dict(self._suffix_trie.get(suffix, {}))
-        else:
+        if len(moves_so_far) < self.n:
+            # early game — exact full-prefix match
             key = tuple(moves_so_far)
             return dict(self._prefix_trie.get(key, {}))
+        # try window sizes from n down to 1
+        sizes = range(self.n, 0, -1) if self.chain else [self.n]
+        for w in sizes:
+            suffix = tuple(moves_so_far[-w:])
+            dist = self._suffix_tries[w].get(suffix, {})
+            if dist:
+                return dict(dist)
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -329,6 +345,7 @@ class OthelloPatternMatcher:
         strategy: str = "LCS",
         top_k: int = 10,
         suffix_n: int = 5,
+        suffix_chain: bool = False,
     ):
         import random as _random
         all_strategies = list(STRATEGIES) + ["SUFFIX"]
@@ -340,7 +357,7 @@ class OthelloPatternMatcher:
         self._trie: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         self._rng = _random.Random(42)
         if strategy == "SUFFIX":
-            self._suffix_matcher = SuffixMatcher(games, n=suffix_n)
+            self._suffix_matcher = SuffixMatcher(games, n=suffix_n, chain=suffix_chain)
             self.strategy = None
         else:
             self._suffix_matcher = None
@@ -541,20 +558,34 @@ class OthelloBoard:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    import sys
+    import argparse
 
-    # Accept a file *or* a folder as the first argument.
-    corpus_path = sys.argv[1] if len(sys.argv) > 1 else "liveothello2010.pgn"
-    strategy    = sys.argv[2] if len(sys.argv) > 2 else "SUFFIX"
+    parser = argparse.ArgumentParser(description="Othello pattern matcher baseline")
+    parser.add_argument("corpus", help="PGN file or folder of PGN files")
+    parser.add_argument("--strategy", default="SUFFIX", choices=list(STRATEGIES) + ["SUFFIX"],
+                        help="Prediction strategy (default: SUFFIX)")
+    parser.add_argument("--suffix-n", type=int, default=5,
+                        help="Suffix window size for SUFFIX strategy (default: 5)")
+    parser.add_argument("--top-k", type=int, default=10,
+                        help="Top-k games for similarity fallback (default: 10)")
+    parser.add_argument("--test-fraction", type=float, default=0.1,
+                        help="Fraction of games held out for testing (default: 0.1)")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Random seed for train/test split (default: 42)")
+    parser.add_argument("--n-test-games", type=int, default=None,
+                        help="Limit evaluation to first N test games (default: all)")
+    parser.add_argument("--chain", action="store_true",
+                        help="Fall back to shorter suffixes if no match found (SUFFIX only)")
+    args = parser.parse_args()
 
     # --- Load, split, build matcher on train only -----------------------
-    print(f"Loading corpus from '{corpus_path}' ...")
-    all_games = load_corpus(corpus_path)
-    train_games, test_games = split_games(all_games, test_fraction=0.1)
+    print(f"Loading corpus from '{args.corpus}' ...")
+    all_games = load_corpus(args.corpus)
+    train_games, test_games = split_games(all_games, test_fraction=args.test_fraction, seed=args.seed)
     print(f"  Total: {len(all_games)} games  |  Train: {len(train_games)}  |  Test: {len(test_games)}")
     print()
 
-    matcher = OthelloPatternMatcher(train_games, strategy=strategy)
+    matcher = OthelloPatternMatcher(train_games, strategy=args.strategy, top_k=args.top_k, suffix_n=args.suffix_n, suffix_chain=args.chain)
     print(matcher)
     print()
 
@@ -573,6 +604,7 @@ if __name__ == "__main__":
     exact_correct = 0
     exact_total   = 0
 
+    test_games = test_games[:args.n_test_games]
     for game in tqdm(test_games, desc='Iterating over games'):
         board = OthelloBoard()
         for ply in range(len(game) - 1):
