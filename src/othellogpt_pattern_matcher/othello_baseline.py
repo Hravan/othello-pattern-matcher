@@ -295,7 +295,7 @@ class SuffixMatcher:
                 next_move = game[i]
                 if i < self.n:
                     self._prefix_trie[tuple(game[:i])][next_move] += 1
-                for w in range(1, min(self.n, i) + 1):
+                for w in range(1, min(self.n, i + 1) + 1):
                     suffix = tuple(game[i - w:i])
                     self._suffix_tries[w][suffix][next_move] += 1
 
@@ -306,12 +306,13 @@ class SuffixMatcher:
         return max(dist, key=dist.get)
 
     def move_distribution(self, moves_so_far: list[str]) -> dict[str, int]:
-        if len(moves_so_far) < self.n:
-            # early game — exact full-prefix match
-            key = tuple(moves_so_far)
-            return dict(self._prefix_trie.get(key, {}))
-        # try window sizes from n down to 1
-        sizes = range(self.n, 0, -1) if self.chain else [self.n]
+        length = len(moves_so_far)
+        # opening position — key is the empty tuple, stored under window size 1
+        if length == 0:
+            return dict(self._suffix_tries[1].get((), {}))
+        # try the longest matching window first, down to 1 if chain=True
+        max_w = min(self.n, length)
+        sizes = range(max_w, 0, -1) if self.chain else [max_w]
         for w in sizes:
             suffix = tuple(moves_so_far[-w:])
             dist = self._suffix_tries[w].get(suffix, {})
@@ -553,6 +554,50 @@ class OthelloBoard:
             self.turn = -self.turn  # opponent also has no moves — game over or pass back
 
 
+
+# ---------------------------------------------------------------------------
+# SuffixMatcher unit tests
+# ---------------------------------------------------------------------------
+
+def test_suffix_matcher():
+    """
+    Verify that SuffixMatcher correctly indexes all contiguous subsequences
+    and predicts the right next move.
+
+    Game: [A, B, C, D, E]
+    At each position i, every window of length 1..min(n,i) ending at i
+    should map to game[i].
+    """
+    games = [['A', 'B', 'C', 'D', 'E']]
+    matcher = SuffixMatcher(games, n=5, chain=True)
+
+    cases = [
+        # query              expected   description
+        ([],                 'A',       "opening position -> first move"),
+        (['A'],              'B',       "after A -> B"),
+        (['A', 'B'],         'C',       "full prefix [A,B] -> C"),
+        (['B'],              'C',       "suffix [B] -> C"),
+        (['A', 'B', 'C'],   'D',       "full prefix [A,B,C] -> D"),
+        (['B', 'C'],         'D',       "suffix [B,C] -> D"),
+        (['C'],              'D',       "suffix [C] -> D"),
+    ]
+
+    all_passed = True
+    for query, expected, description in cases:
+        result = matcher.best_move(query)
+        status = "OK  " if result == expected else "FAIL"
+        print(f"  {status}  {description}: best_move({query}) = {result!r}  (expected {expected!r})")
+        if result != expected:
+            all_passed = False
+
+    print()
+    if all_passed:
+        print("  All tests passed.")
+    else:
+        print("  Some tests FAILED.")
+    print()
+
+
 # ---------------------------------------------------------------------------
 # Demo
 # ---------------------------------------------------------------------------
@@ -577,6 +622,9 @@ if __name__ == "__main__":
     parser.add_argument("--chain", action="store_true",
                         help="Fall back to shorter suffixes if no match found (SUFFIX only)")
     args = parser.parse_args()
+
+    # --- Run unit tests ------------------------------------------------
+    test_suffix_matcher()
 
     # --- Load, split, build matcher on train only -----------------------
     print(f"Loading corpus from '{args.corpus}' ...")
@@ -607,7 +655,7 @@ if __name__ == "__main__":
     test_games = test_games[:args.n_test_games]
     for game in tqdm(test_games, desc='Iterating over games'):
         board = OthelloBoard()
-        for ply in range(len(game) - 1):
+        for ply in tqdm(range(len(game) - 1), desc='Iterating over sequences in one game'):
             prefix    = game[:ply]
             true_move = game[ply]
             predicted = matcher.best_move(prefix)
